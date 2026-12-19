@@ -5,3 +5,4 @@
 /.bazelrc
 /.bazelversion
 /Seed.lock
+/MODULE.bazel.lock
