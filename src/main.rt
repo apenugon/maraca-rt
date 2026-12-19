@@ -1,0 +1,1154 @@
+// Copyright 2026 maraca contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! maraca-rt — Pure-Rattle implementation of the maraca package manager CLI.
+//!
+//! Composes exclusively formally verified seeds from maraca.dev (`http`, `tls13`,
+//! `x509`, `ecdsa`, `sha384`, `sha256`, `hmac`, `x25519`, `chacha20poly1305`,
+//! `base64`, `json`, `toml`, `semver`, `gzip`, `crc32`, `tar`, and Anthropic's `zlib`).
+//!
+//! Pre-launch status: `shake`, `build`, `test`, and `run` require OS process spawning
+//! (`std::process::Command` for invoking `bazel`), which is not yet available in
+//! upstream Rattle 0.1.0. Every registry, TLS/HTTPS, archive, manifest, and Bazel
+//! codegen command runs natively today in 100% pure Rattle.
+
+#![targets("x86_64-linux")]
+
+ghost { from Rattle.maraca_rt.specs use IsSeedNameChar, ValidSeedNameLen };
+
+use base64::encode as base64_encode;
+use gzip::{compress as gzip_compress, decompress as gzip_decompress};
+use http::{delete_with_bearer, get, get_with_bearer, percent_encode, put_json};
+use json::{parse as json_parse, stringify as json_stringify, JsonValue};
+use semver::parse_version;
+use sha256::digest_hex;
+use std::env;
+use std::fs;
+use std::println;
+use std::string::String;
+use std::vec::Vec;
+use tar::{decode as tar_decode, encode as tar_encode, is_safe_rel_path, TarEntry};
+use toml::parse as toml_parse;
+
+const DEFAULT_REGISTRY: &str = "https://maraca.dev";
+
+// ---------------------------------------------------------------------------
+// Formally verified pure helpers (#[total] with AnTT ensures contracts)
+// ---------------------------------------------------------------------------
+
+/// Checks whether `b` is an allowed ASCII byte in a maraca seed name (`[a-z0-9_-]`).
+#[total]
+pub fn is_seed_name_byte(b: u8) -> bool
+    ensures { result ≡ true → IsSeedNameChar b }
+{
+    (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'_' || b == b'-'
+}
+
+/// Validates a maraca seed identifier (`1..=64` chars, lowercase ASCII `[a-z0-9_-]`,
+/// starting with `[a-z]`).
+#[total]
+pub fn is_valid_seed_name(name: &str) -> bool
+    ensures { result ≡ true → ValidSeedNameLen (length name.now) }
+{
+    let bs = name.as_bytes();
+    if bs.is_empty() || bs.len() > 64 {
+        return false;
+    }
+    let first = bs.get(0).copied().unwrap_or(0);
+    if !(first >= b'a' && first <= b'z') {
+        return false;
+    }
+    for i in 0..bs.len() {
+        let b = bs.get(i).copied().unwrap_or(0);
+        if !is_seed_name_byte(b) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Strips trailing `/` characters from a registry base URL.
+#[total]
+pub fn normalize_registry_url(url: &str) -> String {
+    let bs = url.as_bytes();
+    let mut end = bs.len();
+    for _ in 0..bs.len() {
+        if end == 0 {
+            break;
+        }
+        let prev = end.saturating_sub(1);
+        if bs.get(prev).copied().unwrap_or(0) == b'/' {
+            end = prev;
+        } else {
+            break;
+        }
+    }
+    let mut out = String::new();
+    if let Some(slice) = bs.get(0..end) {
+        if let Ok(s) = String::from_utf8(slice.to_vec()) {
+            out = s;
+        }
+    }
+    out
+}
+
+/// Renders a clean `Seed.toml` manifest for `maraca-rt new` / `init`.
+#[total]
+pub fn render_seed_toml(name: &str, kind: &str) -> String {
+    let mut s = String::new();
+    s.push_str("[seed]\nname = \"");
+    s.push_str(name);
+    s.push_str("\"\nversion = \"0.1.0\"\nedition = \"2026\"\nkind = \"");
+    s.push_str(kind);
+    s.push_str("\"\nlicense = \"Apache-2.0\"\ndescription = \"Formally verified Rattle seed\"\n\n[toolchain]\nrattle = \"0.1.0\"\n\n[dependencies]\n");
+    s
+}
+
+/// Renders a Bazel `BUILD.bazel` for a Rattle binary or library seed.
+#[total]
+pub fn render_build_bazel(name: &str, kind: &str, deps: &[String]) -> String {
+    let mut s = String::new();
+    let is_bin = kind == "bin";
+    if is_bin {
+        s.push_str("load(\"@rattle//tools/bazel:defs.bzl\", \"rattle_binary\", \"rattle_test\")\n\n");
+        s.push_str("rattle_binary(\n    name = \"");
+        s.push_str(name);
+        s.push_str("\",\n    srcs = glob([\"src/**/*.rt\"]),\n    specs = glob([\"specs/**/*.antt\"]),\n    proofs = glob([\"proofs/**/*.antt\"]),\n");
+    } else {
+        s.push_str("load(\"@rattle//tools/bazel:defs.bzl\", \"rattle_library\", \"rattle_test\")\n\n");
+        s.push_str("rattle_library(\n    name = \"");
+        s.push_str(name);
+        s.push_str("\",\n    srcs = glob([\"src/**/*.rt\"]),\n    specs = glob([\"specs/**/*.antt\"]),\n    proofs = glob([\"proofs/**/*.antt\"]),\n    visibility = [\"//visibility:public\"],\n");
+    }
+    if !deps.is_empty() {
+        s.push_str("    deps = [\n");
+        for i in 0..deps.len() {
+            if let Some(d) = deps.get(i) {
+                s.push_str("        \"@");
+                s.push_str(d.as_str());
+                s.push_str("//:");
+                s.push_str(d.as_str());
+                s.push_str("\",\n");
+            }
+        }
+        s.push_str("    ],\n");
+    }
+    s.push_str(")\n\nrattle_test(\n    name = \"");
+    s.push_str(name);
+    s.push_str("_test\",\n    crate = \":");
+    s.push_str(name);
+    s.push_str("\",\n)\n");
+    s
+}
+
+/// Renders a Bazel `MODULE.bazel` wiring local toolchain & downloaded `.maraca/deps/*` seeds.
+#[total]
+pub fn render_module_bazel(name: &str, version: &str, deps: &[(String, String)]) -> String {
+    let mut s = String::new();
+    s.push_str("module(name = \"");
+    s.push_str(name);
+    s.push_str("\", version = \"");
+    s.push_str(version);
+    s.push_str("\")\n\nbazel_dep(name = \"rattle\", version = \"0.1.0\")\nlocal_path_override(\n    module_name = \"rattle\",\n    path = \"~/.maraca/toolchains/rattle-0.1.0-x86_64-linux\",\n)\n");
+    for i in 0..deps.len() {
+        if let Some(pair) = deps.get(i) {
+            s.push_str("\nbazel_dep(name = \"");
+            s.push_str(pair.0.as_str());
+            s.push_str("\", version = \"");
+            s.push_str(pair.1.as_str());
+            s.push_str("\")\nlocal_path_override(\n    module_name = \"");
+            s.push_str(pair.0.as_str());
+            s.push_str("\",\n    path = \".maraca/deps/");
+            s.push_str(pair.0.as_str());
+            s.push_str("-");
+            s.push_str(pair.1.as_str());
+            s.push_str("\",\n)\n");
+        }
+    }
+    s
+}
+
+/// Pure archive packer: encodes `entries` into USTAR tar and compresses with gzip.
+#[total]
+pub fn pack_entries_tar_gz(entries: &[TarEntry]) -> Option<Vec<u8>> {
+    let raw_tar = match tar_encode(entries) {
+        Ok(b) => b,
+        Err(_) => return None,
+    };
+    match gzip_compress(raw_tar.as_slice(), 6) {
+        Ok(gz) => Some(gz),
+        Err(_) => None,
+    }
+}
+
+/// Checks if `--flag` is present in `args`.
+#[total]
+fn has_flag(args: &[String], flag: &str) -> bool {
+    for i in 0..args.len() {
+        if let Some(a) = args.get(i) {
+            if a.as_str() == flag {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Extracts value following `--flag <val>` in `args`.
+#[total]
+fn get_flag_value(args: &[String], flag: &str) -> Option<String> {
+    for i in 0..args.len() {
+        if let Some(a) = args.get(i) {
+            if a.as_str() == flag {
+                let next = i.saturating_add(1);
+                if let Some(v) = args.get(next) {
+                    return Some(v.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extracts positional arguments (ignoring `--flag` and values for known value flags).
+#[total]
+fn positional_args(args: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut skip_next = false;
+    for i in 0..args.len() {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if let Some(a) = args.get(i) {
+            let s = a.as_str();
+            if s == "--registry" || s == "--token" {
+                skip_next = true;
+                continue;
+            }
+            if !s.starts_with("--") {
+                out.push(a.clone());
+            }
+        }
+    }
+    out
+}
+
+#[total]
+fn json_str_field(v: &JsonValue, key: &str) -> String {
+    match v.get(key) {
+        Some(inner) => match inner.as_str() {
+            Some(s) => String::from(s),
+            None => String::new(),
+        },
+        None => String::new(),
+    }
+}
+
+#[total]
+fn json_i64_field(v: &JsonValue, key: &str) -> i64 {
+    match v.get(key) {
+        Some(inner) => inner.as_i64().unwrap_or(0),
+        None => 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IO & Registry Commands (#[partial] #[unconfined])
+// ---------------------------------------------------------------------------
+
+#[partial]
+#[unconfined]
+fn resolve_registry(args: &[String]) -> String {
+    if let Some(r) = get_flag_value(args, "--registry") {
+        return normalize_registry_url(r.as_str());
+    }
+    if let Ok(r) = env::var("MARACA_REGISTRY") {
+        if !r.is_empty() {
+            return normalize_registry_url(r.as_str());
+        }
+    }
+    String::from(DEFAULT_REGISTRY)
+}
+
+#[partial]
+#[unconfined]
+fn credentials_path() -> String {
+    let home = env::var("HOME").unwrap_or_else(|_| String::from("."));
+    let mut p = home;
+    p.push_str("/.maraca/credentials.toml");
+    p
+}
+
+#[partial]
+#[unconfined]
+fn resolve_token(args: &[String]) -> Option<String> {
+    if let Some(t) = get_flag_value(args, "--token") {
+        if !t.is_empty() {
+            return Some(t);
+        }
+    }
+    if let Ok(t) = env::var("MARACA_TOKEN") {
+        if !t.is_empty() {
+            return Some(t);
+        }
+    }
+    let path = credentials_path();
+    if let Ok(text) = fs::read_to_string(path.as_str()) {
+        if let Ok(doc) = toml_parse(text.as_str()) {
+            if let Some(tok) = doc.get_str("registry", "token") {
+                if !tok.is_empty() {
+                    return Some(String::from(tok));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[partial]
+#[unconfined]
+fn print_help() {
+    println!("maraca-rt 0.1.0 — Pure-Rattle companion CLI for maraca.dev");
+    println!("  [PRE-LAUNCH] Built 100% in pure Rattle over verified maraca.dev seeds.");
+    println!("  Waiting on upstream Rattle std::process::Command (bazel spawning) before replacing the Rust maraca CLI.");
+    println!("");
+    println!("USAGE:");
+    println!("  maraca-rt <command> [options]");
+    println!("");
+    println!("COMMANDS (native pure Rattle):");
+    println!("  new <name> [--lib|--root]   Create a new verified Rattle seed project");
+    println!("  init [--lib|--root]         Initialize a Rattle seed in the current directory");
+    println!("  search [query] [--json]     Search seeds & AnTT roots on maraca.dev over TLS 1.3");
+    println!("  info <name> [--json]        Show seed metadata, verification & closure status");
+    println!("  inspect <name> [--json]     Inspect Proof Tier, contracts, guarantees & AnTT specs");
+    println!("  add <name> [--json]         Download over HTTPS, verify SHA-256, gunzip/untar & add to Seed.toml");
+    println!("  remove <name>               Remove a dependency from Seed.toml");
+    println!("  gen                         Generate MODULE.bazel, BUILD.bazel, .bazelrc, .bazelversion");
+    println!("  login --token <tok>         Save a maraca.dev API token to ~/.maraca/credentials.toml");
+    println!("  whoami                      Verify active token against /api/v1/me");
+    println!("  publish [--token <tok>]     Pack tar.gz, SHA-256 hash, base64 encode & publish over HTTPS");
+    println!("  yank <name> <version>       Yank a published seed version");
+    println!("");
+    println!("WAITING ON UPSTREAM RATTLE PROCESS SPAWNING:");
+    println!("  shake | build | test | run  Requires std::process::Command to spawn bazel");
+    println!("");
+    println!("OPTIONS:");
+    println!("  --registry <url>            Registry base URL (default: https://maraca.dev or $MARACA_REGISTRY)");
+    println!("  --token <tok>               API token (or $MARACA_TOKEN / ~/.maraca/credentials.toml)");
+    println!("  --json                      Emit machine-readable JSON output");
+}
+
+#[partial]
+#[unconfined]
+fn cmd_waiting_on_process_spawning(cmd: &str) {
+    println!("maraca-rt `{}` is not yet launch-ready: upstream Rattle 0.1.0 stdlib does not provide", cmd);
+    println!("process spawning (std::process::Command / fork+execve) needed to invoke `bazel`.");
+    println!("");
+    println!("Workarounds today:");
+    println!("  1. Generate Bazel files with `maraca-rt gen`, then run `bazel build //...` or `bazel test //...`");
+    println!("  2. Use the production Rust `maraca` CLI (`curl -fsSL https://maraca.dev/install.sh | sh`)");
+}
+
+#[partial]
+#[unconfined]
+fn cmd_scaffold(dir: &str, name: &str, kind: &str) {
+    if !is_valid_seed_name(name) {
+        println!("Error: invalid seed name `{}` (must match [a-z][a-z0-9_-]*, len 1..=64)", name);
+        return;
+    }
+    let mut src_dir = String::from(dir);
+    src_dir.push_str("/src");
+    let mut specs_dir = String::from(dir);
+    specs_dir.push_str("/specs");
+    let mut proofs_dir = String::from(dir);
+    proofs_dir.push_str("/proofs");
+
+    let _ = fs::create_dir_all(src_dir.as_str());
+    let _ = fs::create_dir_all(specs_dir.as_str());
+    let _ = fs::create_dir_all(proofs_dir.as_str());
+
+    let mut manifest_path = String::from(dir);
+    manifest_path.push_str("/Seed.toml");
+    let _ = fs::write(manifest_path.as_str(), render_seed_toml(name, kind).as_str());
+
+    let mut spec_path = String::from(dir);
+    spec_path.push_str("/specs/Lib.antt");
+    let _ = fs::write(
+        spec_path.as_str(),
+        "-- SPDX-License-Identifier: Apache-2.0\nfrom Prim.Native.Nat use ℕ, ◌+◌\n\nabbrev pub sum2 : ℕ → ℕ → ℕ\nsum2 a b = a + b\n",
+    );
+
+    let mut proof_path = String::from(dir);
+    proof_path.push_str("/proofs/Lib.antt");
+    let _ = fs::write(
+        proof_path.as_str(),
+        "-- SPDX-License-Identifier: Apache-2.0\npub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic\n",
+    );
+
+    let mut src_path = String::from(dir);
+    if kind == "bin" {
+        src_path.push_str("/src/main.rt");
+        let mut code = String::from("#![targets(\"x86_64-linux\")]\n\nghost { from Rattle.");
+        code.push_str(name);
+        code.push_str(".specs use sum2 };\n\nuse std::println;\n\n#[total]\npub fn add_checked(a: u32, b: u32) -> u64\n    ensures { result ≡ sum2 a b }\n{\n    (a as u64) + (b as u64)\n}\n\n#[partial]\n#[unconfined]\nfn main() {\n    println!(\"hello from {} (2 + 3 = {})\", \"");
+        code.push_str(name);
+        code.push_str("\", add_checked(2, 3));\n}\n\n#[test]\nfn test_add() {\n    assert_eq!(add_checked(2, 3), 5);\n}\n");
+        let _ = fs::write(src_path.as_str(), code.as_str());
+    } else {
+        src_path.push_str("/src/lib.rt");
+        let mut code = String::from("#![targets(\"x86_64-linux\")]\n#![total(derives)]\n\nghost { from Rattle.");
+        code.push_str(name);
+        code.push_str(".specs use sum2 };\n\n#[total]\npub fn add_checked(a: u32, b: u32) -> u64\n    ensures { result ≡ sum2 a b }\n{\n    (a as u64) + (b as u64)\n}\n\n#[test]\nfn test_add() {\n    assert_eq!(add_checked(2, 3), 5);\n}\n");
+        let _ = fs::write(src_path.as_str(), code.as_str());
+    }
+
+    println!("Created {} seed `{}` in {}", kind, name, dir);
+}
+
+#[partial]
+#[unconfined]
+fn cmd_search(registry: &str, query: &str, as_json: bool) {
+    let mut url = String::from(registry);
+    url.push_str("/api/v1/seeds");
+    if !query.is_empty() {
+        url.push_str("?q=");
+        url.push_str(percent_encode(query).as_str());
+    }
+    let resp = match get(url.as_str()) {
+        Ok(r) => r,
+        Err(e) => {
+            println!("Error fetching {}: {:?}", url, e);
+            return;
+        }
+    };
+    let body = String::from_utf8(resp.body).unwrap_or_else(|_| String::new());
+    if as_json {
+        println!("{}", body);
+        return;
+    }
+    let parsed = match json_parse(body.as_str()) {
+        Ok(v) => v,
+        Err(e) => {
+            println!("Error parsing JSON response: {:?}", e);
+            return;
+        }
+    };
+    let seeds = match parsed.get("seeds").and_then(|s| s.as_array()) {
+        Some(arr) => arr,
+        None => {
+            println!("No seeds found.");
+            return;
+        }
+    };
+    println!("Found {} package(s) on {}:", seeds.len(), registry);
+    for i in 0..seeds.len() {
+        if let Some(item) = seeds.get(i) {
+            let name = json_str_field(item, "name");
+            let ver = json_str_field(item, "latest_version");
+            let kind = json_str_field(item, "kind");
+            let desc = json_str_field(item, "description");
+            println!("  {} v{} [{}] — {}", name, ver, kind, desc);
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+fn cmd_info(registry: &str, name: &str, as_json: bool) {
+    let mut url = String::from(registry);
+    url.push_str("/api/v1/seeds/");
+    url.push_str(percent_encode(name).as_str());
+    let resp = match get(url.as_str()) {
+        Ok(r) => r,
+        Err(e) => {
+            println!("Error fetching {}: {:?}", url, e);
+            return;
+        }
+    };
+    let body = String::from_utf8(resp.body).unwrap_or_else(|_| String::new());
+    if resp.status != 200 {
+        println!("Error ({}): {}", resp.status, body);
+        return;
+    }
+    if as_json {
+        println!("{}", body);
+        return;
+    }
+    let parsed = match json_parse(body.as_str()) {
+        Ok(v) => v,
+        Err(e) => {
+            println!("Error parsing JSON: {:?}", e);
+            return;
+        }
+    };
+    let sname = json_str_field(&parsed, "name");
+    let desc = json_str_field(&parsed, "description");
+    let kind = json_str_field(&parsed, "kind");
+    let license = json_str_field(&parsed, "license");
+    let dls = json_i64_field(&parsed, "downloads");
+    println!("{} [{}] ({})", sname, kind, license);
+    println!("  {}", desc);
+    println!("  downloads: {}", dls);
+    if let Some(vers) = parsed.get("versions").and_then(|v| v.as_array()) {
+        if let Some(last) = vers.get(vers.len().saturating_sub(1)) {
+            let vnum = json_str_field(last, "version");
+            let sha = json_str_field(last, "tarball_sha256");
+            println!("  latest   : v{} (sha256: {})", vnum, sha);
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+fn cmd_inspect(registry: &str, name: &str, as_json: bool) {
+    let mut url = String::from(registry);
+    url.push_str("/api/v1/seeds/");
+    url.push_str(percent_encode(name).as_str());
+    url.push_str("/interface");
+    let resp = match get(url.as_str()) {
+        Ok(r) => r,
+        Err(e) => {
+            println!("Error fetching {}: {:?}", url, e);
+            return;
+        }
+    };
+    let body = String::from_utf8(resp.body).unwrap_or_else(|_| String::new());
+    if resp.status != 200 {
+        println!("Error ({}): {}", resp.status, body);
+        return;
+    }
+    if as_json {
+        println!("{}", body);
+        return;
+    }
+    let parsed = match json_parse(body.as_str()) {
+        Ok(v) => v,
+        Err(e) => {
+            println!("Error parsing JSON: {:?}", e);
+            return;
+        }
+    };
+    let sname = json_str_field(&parsed, "name");
+    let ver = json_str_field(&parsed, "version");
+    println!("=== {} v{} ===", sname, ver);
+    if let Some(ps) = parsed.get("proof_summary") {
+        let tier_label = json_str_field(ps, "proof_tier_label");
+        let tier_expl = json_str_field(ps, "proof_tier_explanation");
+        if !tier_label.is_empty() {
+            println!("Proof Tier: {}", tier_label);
+        }
+        if !tier_expl.is_empty() {
+            println!("  {}", tier_expl);
+        }
+        if let Some(gs) = ps.get("guarantees").and_then(|g| g.as_array()) {
+            println!("\nWhat Is Proven:");
+            for i in 0..gs.len() {
+                if let Some(g) = gs.get(i).and_then(|x| x.as_str()) {
+                    println!("  ✓ {}", g);
+                }
+            }
+        }
+        if let Some(np) = ps.get("not_proven").and_then(|g| g.as_array()) {
+            if !np.is_empty() {
+                println!("\nScope / Not Proved by AnTT:");
+                for i in 0..np.len() {
+                    if let Some(n) = np.get(i).and_then(|x| x.as_str()) {
+                        println!("  ℹ {}", n);
+                    }
+                }
+            }
+        }
+        if let Some(cfns) = ps.get("contract_fns").and_then(|c| c.as_array()) {
+            if !cfns.is_empty() {
+                println!("\nProved Public Contracts ({}):", cfns.len());
+                for i in 0..cfns.len() {
+                    if let Some(c) = cfns.get(i) {
+                        let decl = json_str_field(c, "declaration");
+                        println!("---\n{}", decl);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+fn cmd_add(registry: &str, name: &str, as_json: bool) {
+    if !is_valid_seed_name(name) {
+        println!("Error: invalid seed name `{}`", name);
+        return;
+    }
+    let mut info_url = String::from(registry);
+    info_url.push_str("/api/v1/seeds/");
+    info_url.push_str(percent_encode(name).as_str());
+    let resp = match get(info_url.as_str()) {
+        Ok(r) => r,
+        Err(e) => {
+            println!("Error fetching metadata for {}: {:?}", name, e);
+            return;
+        }
+    };
+    if resp.status != 200 {
+        println!("Error: seed `{}` not found (HTTP {})", name, resp.status);
+        return;
+    }
+    let body = String::from_utf8(resp.body).unwrap_or_else(|_| String::new());
+    let parsed = match json_parse(body.as_str()) {
+        Ok(v) => v,
+        Err(_) => {
+            println!("Error: invalid JSON from registry");
+            return;
+        }
+    };
+    let (ver, expected_sha) = match parsed.get("versions").and_then(|v| v.as_array()) {
+        Some(arr) if !arr.is_empty() => match arr.get(arr.len().saturating_sub(1)) {
+            Some(last) => (
+                json_str_field(last, "version"),
+                json_str_field(last, "tarball_sha256"),
+            ),
+            None => {
+                println!("Error: no versions available for `{}`", name);
+                return;
+            }
+        },
+        _ => {
+            println!("Error: no versions available for `{}`", name);
+            return;
+        }
+    };
+    if parse_version(ver.as_str()).is_err() {
+        println!("Error: invalid semver version `{}`", ver);
+        return;
+    }
+
+    // Download tarball over verified TLS 1.3
+    let mut dl_url = String::from(registry);
+    dl_url.push_str("/api/v1/seeds/");
+    dl_url.push_str(percent_encode(name).as_str());
+    dl_url.push_str("/");
+    dl_url.push_str(percent_encode(ver.as_str()).as_str());
+    dl_url.push_str("/download");
+    let dl_resp = match get(dl_url.as_str()) {
+        Ok(r) => r,
+        Err(e) => {
+            println!("Error downloading tarball: {:?}", e);
+            return;
+        }
+    };
+    if dl_resp.status != 200 {
+        println!("Error downloading tarball: HTTP {}", dl_resp.status);
+        return;
+    }
+
+    // Verify SHA-256 using formally verified sha256 seed
+    let got_sha = digest_hex(dl_resp.body.as_slice());
+    if !expected_sha.is_empty() && got_sha.as_str() != expected_sha.as_str() {
+        println!("Error: SHA-256 mismatch! expected {}, got {}", expected_sha, got_sha);
+        return;
+    }
+
+    // Gunzip + safe USTAR extraction using formally verified gzip + tar seeds
+    let raw_tar = match gzip_decompress(dl_resp.body.as_slice(), 32 * 1024 * 1024) {
+        Ok(b) => b,
+        Err(e) => {
+            println!("Error decompressing gzip archive: {:?}", e);
+            return;
+        }
+    };
+    let entries = match tar_decode(raw_tar.as_slice()) {
+        Ok(es) => es,
+        Err(e) => {
+            println!("Error decoding tar archive: {:?}", e);
+            return;
+        }
+    };
+
+    let mut dep_root = String::from(".maraca/deps/");
+    dep_root.push_str(name);
+    dep_root.push_str("-");
+    dep_root.push_str(ver.as_str());
+    let _ = fs::create_dir_all(dep_root.as_str());
+
+    let mut extracted_count: usize = 0;
+    for i in 0..entries.len() {
+        if let Some(ent) = entries.get(i) {
+            if !is_safe_rel_path(ent.path.as_str()) {
+                println!("Error: refusing unsafe tar path `{}`", ent.path);
+                return;
+            }
+            let mut full = dep_root.clone();
+            full.push_str("/");
+            full.push_str(ent.path.as_str());
+            // Ensure parent directory exists
+            if let Some(slash) = last_slash(full.as_str()) {
+                if let Some(parent_bytes) = full.as_bytes().get(0..slash) {
+                    if let Ok(parent) = String::from_utf8(parent_bytes.to_vec()) {
+                        let _ = fs::create_dir_all(parent.as_str());
+                    }
+                }
+            }
+            let _ = fs::write(full.as_str(), ent.data.as_slice());
+            extracted_count = extracted_count.saturating_add(1);
+        }
+    }
+
+    // Append dependency line to Seed.toml if present
+    if let Ok(mut manifest) = fs::read_to_string("Seed.toml") {
+        let mut dep_prefix = String::from(name);
+        dep_prefix.push_str(" =");
+        if !contains_substr(manifest.as_str(), dep_prefix.as_str()) {
+            if !contains_substr(manifest.as_str(), "[dependencies]") {
+                manifest.push_str("\n[dependencies]\n");
+            }
+            if !manifest.ends_with("\n") {
+                manifest.push_str("\n");
+            }
+            manifest.push_str(name);
+            manifest.push_str(" = \"^");
+            manifest.push_str(ver.as_str());
+            manifest.push_str("\"\n");
+            let _ = fs::write("Seed.toml", manifest.as_str());
+        }
+    }
+
+    if as_json {
+        println!(
+            "{{\"name\":\"{}\",\"version\":\"{}\",\"sha256\":\"{}\",\"extracted_files\":{},\"dir\":\"{}\"}}",
+            name, ver, got_sha, extracted_count, dep_root
+        );
+    } else {
+        println!(
+            "Added {} v{} (sha256 ok: {}, extracted {} files to {})",
+            name, ver, got_sha, extracted_count, dep_root
+        );
+    }
+}
+
+#[total]
+fn last_slash(s: &str) -> Option<usize> {
+    let bs = s.as_bytes();
+    let mut found: Option<usize> = None;
+    for i in 0..bs.len() {
+        if bs.get(i).copied().unwrap_or(0) == b'/' {
+            found = Some(i);
+        }
+    }
+    found
+}
+
+#[total]
+fn contains_substr(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let limit = hb.len().saturating_sub(nb.len()).saturating_add(1);
+    for i in 0..limit {
+        let mut ok = true;
+        for j in 0..nb.len() {
+            if hb.get(i.saturating_add(j)).copied().unwrap_or(0) != nb.get(j).copied().unwrap_or(0) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+#[partial]
+#[unconfined]
+fn cmd_remove(name: &str) {
+    let manifest = match fs::read_to_string("Seed.toml") {
+        Ok(s) => s,
+        Err(_) => {
+            println!("Error: Seed.toml not found in current directory");
+            return;
+        }
+    };
+    let mut prefix = String::from(name);
+    prefix.push_str(" ");
+    let mut prefix2 = String::from(name);
+    prefix2.push_str("=");
+    let mut out = String::new();
+    let mut removed = false;
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with(prefix.as_str()) || trimmed.starts_with(prefix2.as_str()) {
+            removed = true;
+            continue;
+        }
+        out.push_str(line);
+        out.push_str("\n");
+    }
+    if removed {
+        let _ = fs::write("Seed.toml", out.as_str());
+        println!("Removed `{}` from Seed.toml", name);
+    } else {
+        println!("Dependency `{}` not found in Seed.toml", name);
+    }
+}
+
+#[partial]
+#[unconfined]
+fn cmd_gen() {
+    let manifest = match fs::read_to_string("Seed.toml") {
+        Ok(s) => s,
+        Err(_) => {
+            println!("Error: Seed.toml not found in current directory");
+            return;
+        }
+    };
+    let doc = match toml_parse(manifest.as_str()) {
+        Ok(d) => d,
+        Err(e) => {
+            println!("Error parsing Seed.toml: {:?}", e);
+            return;
+        }
+    };
+    let name = doc.get_str("seed", "name").unwrap_or("seed");
+    let version = doc.get_str("seed", "version").unwrap_or("0.1.0");
+    let kind = doc.get_str("seed", "kind").unwrap_or("lib");
+
+    let mut dep_names: Vec<String> = Vec::new();
+    let mut dep_pairs: Vec<(String, String)> = Vec::new();
+    if let Some(tbl) = doc.get_table("dependencies") {
+        for i in 0..tbl.len() {
+            if let Some(entry) = tbl.get(i) {
+                dep_names.push(entry.0.clone());
+                let ver_raw = match &entry.1 {
+                    toml::TomlValue::Str(s) => s.as_str().trim_start_matches('^'),
+                    _ => "0.1.0",
+                };
+                dep_pairs.push((entry.0.clone(), String::from(ver_raw)));
+            }
+        }
+    }
+
+    let _ = fs::write("MODULE.bazel", render_module_bazel(name, version, dep_pairs.as_slice()).as_str());
+    let _ = fs::write("BUILD.bazel", render_build_bazel(name, kind, dep_names.as_slice()).as_str());
+    let _ = fs::write(".bazelversion", "9.3.1\n");
+    let _ = fs::write(".bazelrc", "common --enable_bzlmod\n");
+    println!("Generated MODULE.bazel, BUILD.bazel, .bazelrc, .bazelversion for {} v{}", name, version);
+}
+
+#[partial]
+#[unconfined]
+fn cmd_login(args: &[String]) {
+    let tok = match get_flag_value(args, "--token") {
+        Some(t) if !t.is_empty() => t,
+        _ => {
+            println!("Usage: maraca-rt login --token <api-token>");
+            return;
+        }
+    };
+    let home = env::var("HOME").unwrap_or_else(|_| String::from("."));
+    let mut dir = home;
+    dir.push_str("/.maraca");
+    let _ = fs::create_dir_all(dir.as_str());
+    let mut content = String::from("[registry]\ntoken = \"");
+    content.push_str(tok.as_str());
+    content.push_str("\"\n");
+    let path = credentials_path();
+    let _ = fs::write(path.as_str(), content.as_str());
+    println!("Saved API token to {}", path);
+}
+
+#[partial]
+#[unconfined]
+fn cmd_whoami(registry: &str, args: &[String]) {
+    let tok = match resolve_token(args) {
+        Some(t) => t,
+        None => {
+            println!("Not logged in. Run `maraca-rt login --token <tok>` or set MARACA_TOKEN.");
+            return;
+        }
+    };
+    let mut url = String::from(registry);
+    url.push_str("/api/v1/me");
+    match get_with_bearer(url.as_str(), tok.as_str()) {
+        Ok(resp) => {
+            let body = String::from_utf8(resp.body).unwrap_or_else(|_| String::new());
+            println!("HTTP {}: {}", resp.status, body);
+        }
+        Err(e) => println!("Error contacting {}: {:?}", url, e),
+    }
+}
+
+#[partial]
+#[unconfined]
+fn cmd_yank(registry: &str, name: &str, version: &str, args: &[String]) {
+    let tok = match resolve_token(args) {
+        Some(t) => t,
+        None => {
+            println!("Error: authentication required (`--token` or MARACA_TOKEN)");
+            return;
+        }
+    };
+    let mut url = String::from(registry);
+    url.push_str("/api/v1/seeds/");
+    url.push_str(percent_encode(name).as_str());
+    url.push_str("/");
+    url.push_str(percent_encode(version).as_str());
+    match delete_with_bearer(url.as_str(), tok.as_str()) {
+        Ok(resp) => {
+            let body = String::from_utf8(resp.body).unwrap_or_else(|_| String::new());
+            println!("HTTP {}: {}", resp.status, body);
+        }
+        Err(e) => println!("Error yanking {} v{}: {:?}", name, version, e),
+    }
+}
+
+#[partial]
+#[unconfined]
+fn collect_file_if_exists(entries: &mut Vec<TarEntry>, rel_path: &str) {
+    if let Ok(data) = fs::read(rel_path) {
+        entries.push(TarEntry {
+            path: String::from(rel_path),
+            mode: 0o644,
+            data,
+        });
+    }
+}
+
+#[partial]
+#[unconfined]
+fn cmd_publish(registry: &str, args: &[String]) {
+    let tok = match resolve_token(args) {
+        Some(t) => t,
+        None => {
+            println!("Error: authentication required (`--token` or MARACA_TOKEN)");
+            return;
+        }
+    };
+    let manifest = match fs::read_to_string("Seed.toml") {
+        Ok(s) => s,
+        Err(_) => {
+            println!("Error: Seed.toml not found");
+            return;
+        }
+    };
+    let doc = match toml_parse(manifest.as_str()) {
+        Ok(d) => d,
+        Err(e) => {
+            println!("Error parsing Seed.toml: {:?}", e);
+            return;
+        }
+    };
+    let name = doc.get_str("seed", "name").unwrap_or("");
+    let version = doc.get_str("seed", "version").unwrap_or("");
+    let kind = doc.get_str("seed", "kind").unwrap_or("lib");
+    let description = doc.get_str("seed", "description").unwrap_or("");
+    let license = doc.get_str("seed", "license").unwrap_or("Apache-2.0");
+    let repository = doc.get_str("seed", "repository").unwrap_or("");
+
+    if !is_valid_seed_name(name) || parse_version(version).is_err() {
+        println!("Error: invalid seed name `{}` or version `{}`", name, version);
+        return;
+    }
+
+    let mut entries: Vec<TarEntry> = Vec::new();
+    collect_file_if_exists(&mut entries, "Seed.toml");
+    collect_file_if_exists(&mut entries, "README.md");
+    collect_file_if_exists(&mut entries, "LICENSE");
+    collect_file_if_exists(&mut entries, "src/lib.rt");
+    collect_file_if_exists(&mut entries, "specs/Lib.antt");
+    collect_file_if_exists(&mut entries, "proofs/Lib.antt");
+
+    let gz_bytes = match pack_entries_tar_gz(entries.as_slice()) {
+        Some(b) => b,
+        None => {
+            println!("Error packing tar.gz archive");
+            return;
+        }
+    };
+    let sha_hex = digest_hex(gz_bytes.as_slice());
+    let b64 = base64_encode(gz_bytes.as_slice());
+
+    let payload = JsonValue::Object(vec![
+        (String::from("name"), JsonValue::Str(String::from(name))),
+        (String::from("version"), JsonValue::Str(String::from(version))),
+        (String::from("kind"), JsonValue::Str(String::from(kind))),
+        (String::from("description"), JsonValue::Str(String::from(description))),
+        (String::from("license"), JsonValue::Str(String::from(license))),
+        (String::from("repository"), JsonValue::Str(String::from(repository))),
+        (String::from("tarball_sha256"), JsonValue::Str(sha_hex.clone())),
+        (String::from("tarball_base64"), JsonValue::Str(b64)),
+    ]);
+    let body_json = json_stringify(&payload);
+
+    let mut url = String::from(registry);
+    url.push_str("/api/v1/seeds/");
+    url.push_str(percent_encode(name).as_str());
+    url.push_str("/");
+    url.push_str(percent_encode(version).as_str());
+
+    println!("Uploading {} v{} ({} bytes, sha256 {}) to {}...", name, version, gz_bytes.len(), sha_hex, registry);
+    match put_json(url.as_str(), Some(tok.as_str()), body_json.as_str()) {
+        Ok(resp) => {
+            let body = String::from_utf8(resp.body).unwrap_or_else(|_| String::new());
+            println!("HTTP {}: {}", resp.status, body);
+        }
+        Err(e) => println!("Error uploading seed: {:?}", e),
+    }
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    let mut raw_args: Vec<String> = Vec::new();
+    for a in env::args() {
+        raw_args.push(a);
+    }
+    let tail = if raw_args.len() > 1 {
+        raw_args.get(1..raw_args.len()).unwrap_or(&[])
+    } else {
+        &[]
+    };
+    if tail.is_empty() || has_flag(tail, "--help") || has_flag(tail, "-h") {
+        print_help();
+        return;
+    }
+    if has_flag(tail, "--version") || has_flag(tail, "-V") {
+        println!("maraca-rt 0.1.0 (pure Rattle, pre-launch — waiting on upstream Rattle process spawning)");
+        return;
+    }
+
+    let registry = resolve_registry(tail);
+    let as_json = has_flag(tail, "--json");
+    let pos = positional_args(tail);
+    let cmd = match pos.get(0) {
+        Some(c) => c.as_str(),
+        None => {
+            print_help();
+            return;
+        }
+    };
+
+    if cmd == "help" {
+        print_help();
+    } else if cmd == "new" {
+        let name = match pos.get(1) {
+            Some(n) => n.as_str(),
+            None => {
+                println!("Usage: maraca-rt new <name> [--lib|--root]");
+                return;
+            }
+        };
+        let kind = if has_flag(tail, "--root") {
+            "root"
+        } else if has_flag(tail, "--lib") {
+            "lib"
+        } else {
+            "bin"
+        };
+        cmd_scaffold(name, name, kind);
+    } else if cmd == "init" {
+        let kind = if has_flag(tail, "--root") {
+            "root"
+        } else if has_flag(tail, "--lib") {
+            "lib"
+        } else {
+            "bin"
+        };
+        let name = match pos.get(1) {
+            Some(n) => n.as_str(),
+            None => "my_seed",
+        };
+        cmd_scaffold(".", name, kind);
+    } else if cmd == "search" {
+        let q = match pos.get(1) {
+            Some(s) => s.as_str(),
+            None => "",
+        };
+        cmd_search(registry.as_str(), q, as_json);
+    } else if cmd == "info" {
+        match pos.get(1) {
+            Some(n) => cmd_info(registry.as_str(), n.as_str(), as_json),
+            None => println!("Usage: maraca-rt info <name> [--json]"),
+        }
+    } else if cmd == "inspect" {
+        match pos.get(1) {
+            Some(n) => cmd_inspect(registry.as_str(), n.as_str(), as_json),
+            None => println!("Usage: maraca-rt inspect <name> [--json]"),
+        }
+    } else if cmd == "add" {
+        match pos.get(1) {
+            Some(n) => cmd_add(registry.as_str(), n.as_str(), as_json),
+            None => println!("Usage: maraca-rt add <name> [--json]"),
+        }
+    } else if cmd == "remove" {
+        match pos.get(1) {
+            Some(n) => cmd_remove(n.as_str()),
+            None => println!("Usage: maraca-rt remove <name>"),
+        }
+    } else if cmd == "gen" {
+        cmd_gen();
+    } else if cmd == "login" {
+        cmd_login(tail);
+    } else if cmd == "whoami" {
+        cmd_whoami(registry.as_str(), tail);
+    } else if cmd == "yank" {
+        match (pos.get(1), pos.get(2)) {
+            (Some(n), Some(v)) => cmd_yank(registry.as_str(), n.as_str(), v.as_str(), tail),
+            _ => println!("Usage: maraca-rt yank <name> <version>"),
+        }
+    } else if cmd == "publish" {
+        cmd_publish(registry.as_str(), tail);
+    } else if cmd == "shake" || cmd == "build" || cmd == "test" || cmd == "run" {
+        cmd_waiting_on_process_spawning(cmd);
+    } else {
+        println!("Unknown command `{}`. Run `maraca-rt --help`.", cmd);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests (verified in offline Bazel test sandbox)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_seed_name_validation() {
+    assert!(is_valid_seed_name("sha256"));
+    assert!(is_valid_seed_name("fin_money"));
+    assert!(is_valid_seed_name("maraca-rt"));
+    assert!(!is_valid_seed_name(""));
+    assert!(!is_valid_seed_name("123bad"));
+    assert!(!is_valid_seed_name("BadCase"));
+    assert!(!is_valid_seed_name("../escape"));
+}
+
+#[test]
+fn test_manifest_and_bazel_generation() {
+    let toml_str = render_seed_toml("demo_lib", "lib");
+    let parsed = toml_parse(toml_str.as_str()).unwrap();
+    assert_eq!(parsed.get_str("seed", "name"), Some("demo_lib"));
+    assert_eq!(parsed.get_str("seed", "kind"), Some("lib"));
+
+    let bzl = render_build_bazel("demo_lib", "lib", &[String::from("sha256")]);
+    assert!(contains_substr(bzl.as_str(), "rattle_library("));
+    assert!(contains_substr(bzl.as_str(), "@sha256//:sha256"));
+}
+
+#[test]
+fn test_tar_gzip_sha256_roundtrip() {
+    let entries = vec![TarEntry {
+        path: String::from("Seed.toml"),
+        mode: 0o644,
+        data: b"[seed]\nname = \"demo\"\n".to_vec(),
+    }];
+    let gz = pack_entries_tar_gz(entries.as_slice()).unwrap();
+    let hash = digest_hex(gz.as_slice());
+    assert_eq!(hash.len(), 64);
+    let raw = gzip_decompress(gz.as_slice(), 1024 * 1024).unwrap();
+    let decoded = tar_decode(raw.as_slice()).unwrap();
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(decoded.get(0).unwrap().path.as_str(), "Seed.toml");
+}

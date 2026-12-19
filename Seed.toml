@@ -1,0 +1,22 @@
+[seed]
+name = "maraca_rt"
+version = "0.1.0"
+edition = "2026"
+kind = "bin"
+license = "Apache-2.0"
+description = "Pure-Rattle implementation of the maraca CLI composing formally verified maraca.dev seeds (pre-launch; waiting on upstream Rattle process spawning for bazel invocation)"
+repository = "https://github.com/apenugon/maraca-rt"
+keywords = ["maraca", "rattle", "cli", "package-manager", "self-hosted"]
+
+[toolchain]
+rattle = "0.1.0"
+
+[dependencies]
+base64 = "^0.1.0"
+gzip = "^0.1.0"
+http = "^0.2.1"
+json = "^0.1.0"
+semver = "^0.1.0"
+sha256 = "^0.2.0"
+tar = "^0.1.0"
+toml = "^0.1.0"

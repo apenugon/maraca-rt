@@ -1,0 +1,15 @@
+-- Copyright 2026 maraca contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Formal specifications for pure maraca-rt CLI helpers.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub IsSeedNameChar : ℕ → Type 0
+IsSeedNameChar b =
+  ((97 ≤ b) × (b ≤ 122)) ⊎ (((48 ≤ b) × (b ≤ 57)) ⊎ ((b ≡ 95) ⊎ (b ≡ 45)))
+
+abbrev pub ValidSeedNameLen : ℕ → Type 0
+ValidSeedNameLen n = (1 ≤ n) × (n ≤ 64)

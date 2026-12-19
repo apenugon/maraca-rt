@@ -1,0 +1,7 @@
+/bazel-*
+/.maraca/
+/MODULE.bazel
+/BUILD.bazel
+/.bazelrc
+/.bazelversion
+/Seed.lock
